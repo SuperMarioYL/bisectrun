@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { parseJsonlText } from "../src/parse-jsonl.js";
+import { parseJsonlText, flatten } from "../src/parse-jsonl.js";
 import { align, spanFingerprint, signaturesMatch } from "../src/align.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -364,4 +364,205 @@ test("behavior preservation: Read/Glob/Grep/WebFetch/Task/Edit still match on id
 
 test("Bash spans whose commands differ still diverge (digest superset check)", () => {
   assertDivergenceDetected("Bash", { command: "npm test" }, { command: "npm run build" });
+});
+
+// fix-task-fingerprint-intent-field — the Task fingerprint head interpolated
+// the presentation-only description, while the semantic digest already
+// excluded it. Two Task spans with identical prompt/subagent_type but a
+// reworded description got different fingerprints, spansEqual() returned
+// false, and align() reported matchedDepth 0 with "same tool Task but with
+// different input" — a false divergence on a cosmetic label. The head now
+// uses the prompt intent field, so description is excluded from both halves.
+test("Task spans differing only in description compare equal (no divergence)", () => {
+  const failed = parseJsonlText(singleSpanTranscript("do the task", "Task", {
+    description: "Review the code",
+    prompt: "Review the parser",
+    subagent_type: "general-purpose",
+  }));
+  const good = parseJsonlText(singleSpanTranscript("do the task", "Task", {
+    description: "Inspect the code",
+    prompt: "Review the parser",
+    subagent_type: "general-purpose",
+  }));
+  assert.equal(spanFingerprint(failed.spans[0]), spanFingerprint(good.spans[0]));
+  const result = align(failed, good);
+  assert.equal(result.matchedDepth, 1);
+  assert.equal(result.firstDivergence, null);
+  assert.equal(result.goodDivergence, null);
+  assert.equal(result.reason, "Runs align completely — no divergence detected.");
+});
+
+test("Task spans with the same description and prompt stay identical (control)", () => {
+  const input = { description: "Review the code", prompt: "Review the parser", subagent_type: "general-purpose" };
+  const failed = parseJsonlText(singleSpanTranscript("do the task", "Task", input));
+  const good = parseJsonlText(singleSpanTranscript("do the task", "Task", input));
+  assert.equal(spanFingerprint(failed.spans[0]), spanFingerprint(good.spans[0]));
+  const result = align(failed, good);
+  assert.equal(result.matchedDepth, 1);
+  assert.equal(result.firstDivergence, null);
+  assert.equal(result.reason, "Runs align completely — no divergence detected.");
+});
+
+test("Task spans differing only in subagent_type diverge", () => {
+  assertDivergenceDetected("Task",
+    { description: "Review the code", prompt: "Review the parser", subagent_type: "general-purpose" },
+    { description: "Review the code", prompt: "Review the parser", subagent_type: "code-reviewer" });
+});
+
+// fix-align-chronological-order — align() compared spans in flatten()'s
+// depth-first tree order, which can emit a later sidechain descendant before
+// an earlier sibling when parallel branches interleave in time, so the reported
+// first divergence was not the chronologically first difference. align() now
+// stably sorts the deduplicated span sequence by timestamp ascending (original
+// index on ties).
+function interleavedTranscript(o: { s1bTs: string; s1bCommand: string; s2aPath: string }): string {
+  const base = { cwd: "/repo/x", gitBranch: "main" };
+  return [
+    JSON.stringify({
+      parentUuid: null, uuid: "r1", type: "assistant", timestamp: "2026-09-16T09:00:10.000Z", ...base,
+      message: { role: "assistant", content: [
+        { type: "tool_use", id: "su0a", name: "Task", input: { description: "one", prompt: "Task one", subagent_type: "general-purpose" } },
+        { type: "tool_use", id: "su0b", name: "Task", input: { description: "two", prompt: "Task two", subagent_type: "general-purpose" } },
+      ] },
+    }),
+    JSON.stringify({
+      parentUuid: "r1", uuid: "s1a", type: "assistant", timestamp: "2026-09-16T09:00:20.000Z", ...base,
+      message: { role: "assistant", content: [{ type: "tool_use", id: "su1", name: "Bash", input: { command: "echo s1a" } }] },
+    }),
+    JSON.stringify({
+      parentUuid: "r1", uuid: "s2a", type: "assistant", timestamp: "2026-09-16T09:00:30.000Z", ...base,
+      message: { role: "assistant", content: [{ type: "tool_use", id: "su2", name: "Read", input: { file_path: o.s2aPath } }] },
+    }),
+    JSON.stringify({
+      parentUuid: "s1a", uuid: "s1b", type: "assistant", timestamp: o.s1bTs, ...base,
+      message: { role: "assistant", content: [{ type: "tool_use", id: "su3", name: "Bash", input: { command: o.s1bCommand } }] },
+    }),
+    JSON.stringify({
+      parentUuid: "s2a", uuid: "s2b", type: "assistant", timestamp: "2026-09-16T09:00:50.000Z", ...base,
+      message: { role: "assistant", content: [{ type: "tool_use", id: "su4", name: "Write", input: { file_path: "src/out.ts", content: "s2b" } }] },
+    }),
+  ].join("\n");
+}
+
+test("align reports the chronologically first divergence across interleaved branches", () => {
+  const failed = parseJsonlText(interleavedTranscript({
+    s1bTs: "2026-09-16T09:00:40.000Z", s1bCommand: "echo failed-s1b", s2aPath: "src/failed.ts",
+  }));
+  const good = parseJsonlText(interleavedTranscript({
+    s1bTs: "2026-09-16T09:00:40.000Z", s1bCommand: "echo good-s1b", s2aPath: "src/good.ts",
+  }));
+
+  // flatten() still walks depth-first, emitting s1b (09:00:40) before s2a (09:00:30).
+  const flat = flatten(failed.roots);
+  assert.deepEqual(flat.map((s) => s.id), ["su0a", "su0b", "su1", "su3", "su2", "su4"]);
+
+  // The chronologically first difference is s2a (su2, 09:00:30), not s1b (su3).
+  const result = align(failed, good);
+  assert.equal(result.matchedDepth, 3);
+  assert.equal(result.firstDivergence?.id, "su2");
+  assert.equal(result.goodDivergence?.id, "su2");
+  assert.match(result.reason, /"Read"/);
+});
+
+test("align chronological control: non-interleaved s1b at 09:00:25 reports s1b", () => {
+  const failed = parseJsonlText(interleavedTranscript({
+    s1bTs: "2026-09-16T09:00:25.000Z", s1bCommand: "echo failed-s1b", s2aPath: "src/failed.ts",
+  }));
+  const good = parseJsonlText(interleavedTranscript({
+    s1bTs: "2026-09-16T09:00:25.000Z", s1bCommand: "echo good-s1b", s2aPath: "src/good.ts",
+  }));
+  const result = align(failed, good);
+  assert.equal(result.matchedDepth, 3);
+  assert.equal(result.firstDivergence?.id, "su3");
+  assert.equal(result.goodDivergence?.id, "su3");
+});
+
+// fix-fingerprint-prefix-canonical-json — MultiEdit and the fallback arm built
+// their readable prefix from plain JSON.stringify of the parsed input, which
+// preserves transcript key order, so a key-order-only difference produced
+// different fingerprints (and a false divergence) even though semantic()
+// canonicalizes and the digests were equal. The prefixes now use canonicalJson.
+test("MultiEdit spans with swapped edit-object key order compare equal", () => {
+  const failed = parseJsonlText(multieditTranscript([{ old_string: "a", new_string: "b" }]));
+  const good = parseJsonlText(multieditTranscript([{ new_string: "b", old_string: "a" }]));
+  assert.equal(spanFingerprint(failed.spans[1]), spanFingerprint(good.spans[1]));
+  const result = align(failed, good);
+  assert.equal(result.commonPrefix.length, 2);
+  assert.equal(result.firstDivergence, null);
+  assert.equal(result.reason, "Runs align completely — no divergence detected.");
+});
+
+test("fallback tool spans with swapped input key order compare equal", () => {
+  const failed = parseJsonlText(singleSpanTranscript("do the task", "mcp__srv__do", { a: 1, b: 2 }));
+  const good = parseJsonlText(singleSpanTranscript("do the task", "mcp__srv__do", { b: 2, a: 1 }));
+  assert.equal(spanFingerprint(failed.spans[0]), spanFingerprint(good.spans[0]));
+  const result = align(failed, good);
+  assert.equal(result.matchedDepth, 1);
+  assert.equal(result.firstDivergence, null);
+  assert.equal(result.reason, "Runs align completely — no divergence detected.");
+});
+
+test("fallback tool spans with a changed value still diverge", () => {
+  assertDivergenceDetected("mcp__srv__do", { a: 1, b: 2 }, { b: 3, a: 1 });
+});
+
+// fix-align-signature-reason-guard — when signatures differ and the good run
+// is a strict extension, the length-mismatch branch set goodDivergence and the
+// extra-step reason, then the signature override (gated only on
+// !firstDivergence) overwrote the reason with "Run signatures differ",
+// dropping the actual divergence explanation. The override now applies only
+// when neither side has a divergence.
+function twoStepTranscript(prompt: string): string {
+  const base = { cwd: "/repo/x", gitBranch: "main" };
+  return [
+    JSON.stringify({ parentUuid: null, uuid: "u1", type: "user", message: { role: "user", content: [{ type: "text", text: prompt }] }, timestamp: "2026-09-16T09:00:00.000Z", ...base }),
+    JSON.stringify({ parentUuid: "u1", uuid: "a1", type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "tu1", name: "Bash", input: { command: "npm test" } }] }, timestamp: "2026-09-16T09:00:05.000Z", ...base }),
+    JSON.stringify({ parentUuid: "a1", uuid: "u2", type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu1", content: "ok", is_error: false }] }, timestamp: "2026-09-16T09:00:06.000Z", ...base }),
+    JSON.stringify({ parentUuid: "u2", uuid: "a2", type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "tu2", name: "Read", input: { file_path: "src/math.ts" } }] }, timestamp: "2026-09-16T09:00:10.000Z", ...base }),
+    JSON.stringify({ parentUuid: "a2", uuid: "u3", type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu2", content: "ok", is_error: false }] }, timestamp: "2026-09-16T09:00:11.000Z", ...base }),
+  ].join("\n");
+}
+
+test("differing signatures keep the good-run extra-step divergence reason", () => {
+  const failed = parseJsonlText(singleSpanTranscript("Fix the failing test in src/math.ts", "Bash", { command: "npm test" }));
+  const good = parseJsonlText(twoStepTranscript("Fix a completely different task"));
+  const result = align(failed, good);
+  assert.equal(result.signaturesMatch, false);
+  assert.equal(result.matchedDepth, 1);
+  assert.equal(result.firstDivergence, null);
+  assert.equal(result.goodDivergence?.name, "Read");
+  assert.equal(result.reason, 'First divergence: good run continued past the failed run with an extra "Read" step.');
+});
+
+test("matching signatures keep the good-run extra-step divergence reason (control)", () => {
+  const prompt = "Fix the failing test in src/math.ts";
+  const failed = parseJsonlText(singleSpanTranscript(prompt, "Bash", { command: "npm test" }));
+  const good = parseJsonlText(twoStepTranscript(prompt));
+  const result = align(failed, good);
+  assert.equal(result.signaturesMatch, true);
+  assert.equal(result.matchedDepth, 1);
+  assert.equal(result.firstDivergence, null);
+  assert.equal(result.goodDivergence?.name, "Read");
+  assert.equal(result.reason, 'First divergence: good run continued past the failed run with an extra "Read" step.');
+});
+
+test("differing signatures keep the failed-run extra-step reason", () => {
+  const failed = parseJsonlText(twoStepTranscript("Fix a completely different task"));
+  const good = parseJsonlText(singleSpanTranscript("Fix the failing test in src/math.ts", "Bash", { command: "npm test" }));
+  const result = align(failed, good);
+  assert.equal(result.signaturesMatch, false);
+  assert.equal(result.matchedDepth, 1);
+  assert.equal(result.firstDivergence?.name, "Read");
+  assert.equal(result.goodDivergence, null);
+  assert.equal(result.reason, 'First divergence: failed run continued past the good run with an extra "Read" step.');
+});
+
+test("differing signatures with identical spans keep the signature-mismatch reason", () => {
+  const failed = parseJsonlText(singleSpanTranscript("Fix the failing test in src/math.ts", "Bash", { command: "npm test" }));
+  const good = parseJsonlText(singleSpanTranscript("Fix a completely different task", "Bash", { command: "npm test" }));
+  const result = align(failed, good);
+  assert.equal(result.signaturesMatch, false);
+  assert.equal(result.firstDivergence, null);
+  assert.equal(result.goodDivergence, null);
+  assert.equal(result.reason, "Run signatures differ (cwd / branch / prompt) — these may not be the same task.");
 });

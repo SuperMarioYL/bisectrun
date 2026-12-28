@@ -83,13 +83,6 @@ export function spanFingerprint(span: Span): string {
 
   const str = (v: unknown): string => (typeof v === "string" ? v : "");
   const head = (v: string, n = 80): string => v.split("\n")[0].slice(0, n).trim();
-  const hashish = (v: unknown): string => {
-    try {
-      return String(JSON.stringify(v ?? ""));
-    } catch {
-      return String(v ?? "");
-    }
-  };
   // Short digest of the full semantic key — the discrimination half of the
   // fingerprint. 12 hex chars (48 bits) makes an accidental collision
   // negligible for run-length span lists. (fix-fingerprint-truncation-collisions)
@@ -133,7 +126,10 @@ export function spanFingerprint(span: Span): string {
       // (invisible to the head of the JSON serialization) still diverges.
       // (fix-write-multiedit-fingerprint-ignores-content,
       // fix-fingerprint-truncation-collisions)
-      return `MultiEdit:${str(input.file_path)}|${head(hashish(input.edits), 60)}#${semantic()}`;
+      // The prefix is built from the canonical form so a key-order-only
+      // difference cannot fake a divergence either.
+      // (fix-fingerprint-prefix-canonical-json)
+      return `MultiEdit:${str(input.file_path)}|${head(canonicalJson(input.edits), 60)}#${semantic()}`;
     case "Write":
       // Key on file_path + content head, not file_path alone. Before this, two
       // runs that Write the same file with DIFFERENT content produced IDENTICAL
@@ -161,9 +157,12 @@ export function spanFingerprint(span: Span): string {
       return `Grep:${str(input.pattern)}|${str(input.path)}#${semantic()}`;
     case "Task":
       // The prompt is the instruction the sub-agent receives; the description
-      // is only a label (and stays a presentation field).
-      // (fix-fingerprint-ignores-remaining-input-fields)
-      return `Task:${head(str(input.description))}#${semantic()}`;
+      // is only presentation, so the head must use the intent field too.
+      // A reworded description with the same prompt/subagent_type compares
+      // equal instead of reporting a divergence.
+      // (fix-fingerprint-ignores-remaining-input-fields,
+      // fix-task-fingerprint-intent-field)
+      return `Task:${head(str(input.prompt))}#${semantic()}`;
     case "TodoWrite":
       // Key on the todo content, not just the count — two same-length but
       // different todo lists are a different plan and must diverge.
@@ -176,7 +175,9 @@ export function spanFingerprint(span: Span): string {
     case "WebSearch":
       return `WebSearch:${head(str(input.query))}#${semantic()}`;
     default:
-      return `${toolName}:${head(hashish(input), 80)}#${semantic()}`;
+      // Canonical prefix so input key order cannot fake a divergence.
+      // (fix-fingerprint-prefix-canonical-json)
+      return `${toolName}:${head(canonicalJson(input), 80)}#${semantic()}`;
   }
 }
 
@@ -197,6 +198,34 @@ function divergenceReason(failed: Span, good: Span | null): string {
   return `First divergence: same tool "${failed.name}" but with different input —\n  failed: ${spanFingerprint(failed)}\n  good:   ${spanFingerprint(good)}`;
 }
 
+/**
+ * Order a run's spans chronologically by timestamp, tie-breaking on their
+ * original relative index so equal timestamps keep a deterministic order.
+ * flatten() walks the parentUuid tree depth-first, which interleaves
+ * parallel sidechain branches in pre-order, not time order; sorting the
+ * deduplicated acyclic sequence here makes align() report the
+ * chronologically first divergence. (fix-align-chronological-order)
+ */
+function inChronologicalOrder(spans: Span[]): Span[] {
+  const seen = new Set<string>();
+  const unique: Span[] = [];
+  for (const span of spans) {
+    if (seen.has(span.id)) continue;
+    seen.add(span.id);
+    unique.push(span);
+  }
+  return unique
+    .map((span, index) => ({ span, index }))
+    .sort((a, b) => {
+      const ta = a.span.ts ?? "";
+      const tb = b.span.ts ?? "";
+      if (ta < tb) return -1;
+      if (ta > tb) return 1;
+      return a.index - b.index;
+    })
+    .map((entry) => entry.span);
+}
+
 /** Align two parsed runs and locate the first divergence. */
 export function align(failed: ParsedRun, good: ParsedRun): AlignmentResult {
   const sigsMatch = signaturesMatch(failed.signature, good.signature);
@@ -205,8 +234,8 @@ export function align(failed: ParsedRun, good: ParsedRun): AlignmentResult {
   const goodFlat = flatten(good.roots.length ? good.roots : good.spans.map((s) => ({ ...s, parent: null })));
 
   // Use the raw chronological list when flattening produced nothing useful.
-  const fList = failedFlat.length ? failedFlat : failed.spans;
-  const gList = goodFlat.length ? goodFlat : good.spans;
+  const fList = inChronologicalOrder(failedFlat.length ? failedFlat : failed.spans);
+  const gList = inChronologicalOrder(goodFlat.length ? goodFlat : good.spans);
 
   const commonPrefix: Span[] = [];
   let firstDivergence: Span | null = null;
@@ -244,7 +273,7 @@ export function align(failed: ParsedRun, good: ParsedRun): AlignmentResult {
     }
   }
 
-  if (!sigsMatch && !firstDivergence) {
+  if (!sigsMatch && !firstDivergence && !goodDivergence) {
     reason = "Run signatures differ (cwd / branch / prompt) — these may not be the same task.";
   }
 

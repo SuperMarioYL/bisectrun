@@ -1,0 +1,80 @@
+name: release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Test
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+      - name: Pack tarball into dist/
+        run: |
+          mkdir -p dist
+          npm pack --pack-destination dist
+
+      - name: Generate checksums
+        run: |
+          cd dist
+          sha256sum *.tgz > checksums.txt
+          cat checksums.txt
+
+      - name: Upload downloadable artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: bisectrun-dist
+          path: |
+            dist/*.tgz
+            dist/checksums.txt
+
+  publish-npm:
+    runs-on: ubuntu-latest
+    needs: pack
+    # Opt-in: set the repository variable PUBLISH_NPM=true and add an NPM_TOKEN
+    # secret when the package should also be published to npmjs.
+    if: ${{ vars.PUBLISH_NPM == 'true' }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Install
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Publish to npm
+        run: npm publish --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

@@ -24,10 +24,20 @@
  */
 
 import { homedir } from "node:os";
-import { createHash } from "node:crypto";
-import { join } from "node:path";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
-import { parseJsonlFile, sanitizeCwd, type ParsedRun } from "./parse-jsonl.js";
+import { createHash, randomUUID } from "node:crypto";
+import { join, resolve } from "node:path";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { parseJsonlFile, parseJsonlText, sanitizeCwd, type ParsedRun } from "./parse-jsonl.js";
 import { signaturesMatch } from "./align.js";
 import type { RunSignature } from "./types.js";
 
@@ -54,6 +64,181 @@ export function signatureHash(sig: RunSignature): string {
 /** Resolve the on-disk reference path for a run's signature. */
 export function refPath(sig: RunSignature, home: string = homedir()): string {
   return join(refsDir(home), `${signatureHash(sig)}.jsonl`);
+}
+
+/** Sidecar metadata path for a captured reference. */
+function metaPath(ref: string): string {
+  return `${ref}.meta.json`;
+}
+
+/**
+ * Identity + completeness certificate persisted alongside a captured reference.
+ * `sourcePath` records where the cache came from, while `bytes` and `sha256`
+ * let a cache hit prove it still holds exactly the bytes that were captured.
+ */
+interface CacheMetadata {
+  sourcePath: string;
+  bytes: number;
+  sha256: string;
+}
+
+function sha256Hex(bytes: Buffer | string): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+type ReadOutcome =
+  | { status: "ok"; bytes: Buffer }
+  | { status: "missing" }
+  | { status: "error"; detail: string };
+
+/**
+ * Read a cache file without interpreting it. Reading is kept separate from
+ * validation so a transient filesystem error (EACCES/EMFILE/EIO) is never
+ * mistaken for corrupt content: only a cache whose bytes were read and then
+ * failed validation is deleted. A missing file is reported distinctly so a
+ * race with deletion falls through to the scan instead of becoming an error.
+ * (fix-cache-preserve-on-read-error)
+ */
+function readBytesSeparately(path: string): ReadOutcome {
+  try {
+    return { status: "ok", bytes: readFileSync(path) };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return { status: "missing" };
+    const detail = err instanceof Error ? err.message : String(err);
+    return { status: "error", detail };
+  }
+}
+
+function parseCacheMetadata(text: string | null): CacheMetadata | null {
+  if (text === null) return null;
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const m = raw as Record<string, unknown>;
+  if (typeof m.sourcePath !== "string" || m.sourcePath.length === 0) return null;
+  if (typeof m.bytes !== "number" || !Number.isInteger(m.bytes) || m.bytes < 0) return null;
+  if (typeof m.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(m.sha256)) return null;
+  return { sourcePath: m.sourcePath, bytes: m.bytes, sha256: m.sha256 };
+}
+
+/**
+ * A cache is complete only if it ends with a newline and its final non-empty
+ * line parses as JSON. parseJsonlText tolerates a torn tail line (correct for
+ * live transcripts), which would otherwise let a cache truncated mid-line
+ * parse as a shorter run and be trusted forever. (fix-cache-hit-reference-integrity)
+ */
+function hasTerminatedFinalLine(text: string): boolean {
+  if (!text.endsWith("\n")) return false;
+  const lines = text.split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    try {
+      JSON.parse(line);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+/**
+ * The candidate predicate shared by the project-dir scan and the cache-hit
+ * path: a usable reference has at least one span, is a completed successful
+ * run, matches the failed run's task signature, and is not the failed run
+ * itself. Returns a rejection reason, or null when the run is a candidate.
+ * (fix-cache-hit-reference-integrity)
+ */
+function candidateRejection(
+  run: ParsedRun,
+  sig: RunSignature,
+  failedIds: ReadonlySet<string>,
+): string | null {
+  if (run.spans.length === 0) return "no tool_use spans";
+  if (run.spans.some((s) => failedIds.has(s.id))) return "shares a span id with the failed run";
+  if (!isSuccessfulRun(run)) return "not a completed successful run";
+  if (!signaturesMatch(sig, run.signature)) return "task signature differs";
+  return null;
+}
+
+/**
+ * Validate already-read cache bytes against the stored integrity certificate
+ * and the candidate predicate. Any failure means the cache cannot be trusted:
+ * the cache and its sidecar are deleted and the scan re-runs.
+ * (fix-cache-hit-reference-integrity)
+ */
+function validateCachedReference(
+  cacheBytes: Buffer,
+  metadataText: string | null,
+  sig: RunSignature,
+  failedIds: ReadonlySet<string>,
+): boolean {
+  const meta = parseCacheMetadata(metadataText);
+  if (!meta) return false;
+  if (cacheBytes.length !== meta.bytes) return false;
+  if (sha256Hex(cacheBytes) !== meta.sha256) return false;
+  const text = cacheBytes.toString("utf8");
+  if (!hasTerminatedFinalLine(text)) return false;
+  let cached: ParsedRun;
+  try {
+    cached = parseJsonlText(text);
+  } catch {
+    return false;
+  }
+  return candidateRejection(cached, sig, failedIds) === null;
+}
+
+/** Delete a cache and its sidecar best-effort (a cleanup failure must not throw). */
+function removeCacheFiles(ref: string): void {
+  for (const path of [ref, metaPath(ref)]) {
+    try {
+      rmSync(path, { force: true });
+    } catch {
+      // Best-effort cleanup; fall through to the scan regardless.
+    }
+  }
+}
+
+/**
+ * Publish a captured reference atomically: copy the source to a temp file in
+ * refsDir, hash/measure that file, rename it onto refPath, then write the
+ * metadata sidecar via its own temp file + rename. On any copy/write failure
+ * remove the temp files and any file already published, leaving no partial
+ * cache behind. (fix-cache-hit-reference-integrity)
+ */
+function publishReference(sourcePath: string, ref: string, home: string): void {
+  const dir = refsDir(home);
+  mkdirSync(dir, { recursive: true });
+  const token = `${process.pid}-${randomUUID()}`;
+  const tempRef = join(dir, `.tmp-${token}.jsonl`);
+  const tempMeta = join(dir, `.tmp-${token}.meta.json`);
+  try {
+    copyFileSync(sourcePath, tempRef);
+    const bytes = readFileSync(tempRef);
+    const meta: CacheMetadata = {
+      sourcePath: resolve(sourcePath),
+      bytes: bytes.length,
+      sha256: sha256Hex(bytes),
+    };
+    renameSync(tempRef, ref);
+    writeFileSync(tempMeta, `${JSON.stringify(meta)}\n`);
+    renameSync(tempMeta, metaPath(ref));
+  } catch (err) {
+    for (const path of [tempRef, tempMeta, ref, metaPath(ref)]) {
+      try {
+        rmSync(path, { force: true });
+      } catch {
+        // ignore cleanup failure
+      }
+    }
+    throw err;
+  }
 }
 
 /**
@@ -98,37 +283,47 @@ export interface AutocaptureResult {
 export function resolveReference(failedRun: ParsedRun, home: string = homedir()): AutocaptureResult {
   const sig = failedRun.signature;
   const ref = refPath(sig, home);
+  const failedIds = new Set(failedRun.spans.map((s) => s.id));
 
   if (existsSync(ref)) {
-    // Validate the cache before trusting it. The cache is written by
-    // copyFileSync (below), which is NOT atomic (O_TRUNC + chunked write),
-    // so a disk-full (ENOSPC) or killed-mid-write leaves a partial/truncated
-    // file on disk. The v0.4.0 write-failure catch falls back to the uncached
-    // source path but did not clean up the partial file, so the very next
-    // invocation hit this `existsSync(ref)` → true branch and returned the
-    // corrupt path — cli.ts then called parseJsonlFile(ref) and the v0.3.0
-    // guard threw "no parseable transcript records in <cache path>" on every
-    // subsequent auto-resolve, sticking the headline m3 feature on a
-    // misleading error pointing at a file the user never named. Self-heal
-    // instead: parse-validate the cache on hit; on failure, delete the
-    // corrupt file (force, in its own try so a cleanup failure cannot trade
-    // one throw for another) and fall through to the normal scan. This covers
-    // all corruption sources (partial ENOSPC write, manual edit, disk
-    // corruption). (fix-autocapture-corrupt-cache-no-selfheal)
-    try {
-      parseJsonlFile(ref);
-      return {
-        ok: true,
-        referencePath: ref,
-        reason: `reference resolved from cache at ${ref}`,
-      };
-    } catch {
-      try {
-        rmSync(ref, { force: true });
-      } catch {
-        // A cleanup failure must not trade one throw for another — fall
-        // through to the scan regardless.
+    // Validate the cache before trusting it. A cache is only accepted when its
+    // bytes match the persisted integrity certificate (sourcePath, byte length,
+    // sha256), it ends with a newline-terminated JSON line, and the parsed run
+    // satisfies the same candidate predicate the project-dir scan applies.
+    // A partial prefix, torn tail, missing/mismatched metadata, or an invalid
+    // or differently-signed run must not become the permanent reference: on
+    // any validation failure delete the cache + sidecar and fall through to
+    // the scan. Reading is kept separate from validating so a transient
+    // filesystem error (EACCES/EMFILE/EIO) preserves the file and reports the
+    // read error instead of deleting a still-valid reference.
+    // (fix-cache-hit-reference-integrity, fix-cache-preserve-on-read-error)
+    const cacheRead = readBytesSeparately(ref);
+    if (cacheRead.status === "error") {
+      return unresolved(sig, home, `could not read cached reference ${ref}: ${cacheRead.detail}`);
+    }
+    if (cacheRead.status === "ok") {
+      const metaRead = readBytesSeparately(metaPath(ref));
+      if (metaRead.status === "error") {
+        return unresolved(
+          sig,
+          home,
+          `could not read cached reference metadata ${metaPath(ref)}: ${metaRead.detail}`,
+        );
       }
+      const cached = validateCachedReference(
+        cacheRead.bytes,
+        metaRead.status === "ok" ? metaRead.bytes.toString("utf8") : null,
+        sig,
+        failedIds,
+      );
+      if (cached) {
+        return {
+          ok: true,
+          referencePath: ref,
+          reason: `reference resolved from cache at ${ref}`,
+        };
+      }
+      removeCacheFiles(ref);
     }
   }
 
@@ -136,8 +331,6 @@ export function resolveReference(failedRun: ParsedRun, home: string = homedir())
   if (!existsSync(projectDir)) {
     return unresolved(sig, home, `no Claude Code project directory at ${projectDir}`);
   }
-
-  const failedIds = new Set(failedRun.spans.map((s) => s.id));
 
   // Most recent first — the "last successful" run is the freshest match.
   // readdirSync is wrapped (not just the per-entry statSync below) so an
@@ -180,11 +373,7 @@ export function resolveReference(failedRun: ParsedRun, home: string = homedir())
       // tolerance for partial tails.
       continue;
     }
-    if (run.spans.length === 0) continue;
-    // Exclude the failed run itself (it may live in the same project dir).
-    if (run.spans.some((s) => failedIds.has(s.id))) continue;
-    if (!isSuccessfulRun(run)) continue;
-    if (!signaturesMatch(sig, run.signature)) continue;
+    if (candidateRejection(run, sig, failedIds) !== null) continue;
 
     // Cache the matched reference transcript into ~/.bisect-run/refs/. The
     // cache is an optimization (it avoids re-scanning on the next invocation),
@@ -195,8 +384,7 @@ export function resolveReference(failedRun: ParsedRun, home: string = homedir())
     // write failure clearly and fall back to the uncached source candidate
     // path so the good run is still resolved. (fix-autocapture-swallow-refs-write)
     try {
-      mkdirSync(refsDir(home), { recursive: true });
-      copyFileSync(c.path, ref);
+      publishReference(c.path, ref, home);
       return {
         ok: true,
         referencePath: ref,
@@ -204,18 +392,6 @@ export function resolveReference(failedRun: ParsedRun, home: string = homedir())
       };
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
-      // A failed copyFileSync (ENOSPC, EACCES) may have left a partial cache
-      // file on disk — remove it so the next invocation's cache-hit path
-      // doesn't return a corrupt path (which would throw downstream). A
-      // cleanup failure must not trade one throw for another. (Part of
-      // fix-autocapture-corrupt-cache-no-selfheal: the cache-hit path now
-      // also self-heals, but proactively removing the partial file here
-      // avoids surfacing the corrupt-cache path in the first place.)
-      try {
-        rmSync(ref, { force: true });
-      } catch {
-        // ignore cleanup failure
-      }
       return {
         ok: true,
         referencePath: c.path,

@@ -28,12 +28,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `signatureHash` normalize it when comparing or hashing, `--json` and
   `/result.json` carry the full prompt, and the headless signature-mismatch
   warning still prints one first line truncated to 200 characters.
+- **Cached references are verified against an integrity sidecar and the scan's
+  candidate predicate** (`src/autocapture.ts`). The cache-hit path trusted any
+  parseable transcript, so a line-boundary prefix of a real transcript (3 of 5
+  lines) parsed as a shorter successful run and produced a fabricated verdict,
+  a torn mid-line tail was silently skipped, and a missing `tool_result`,
+  `is_error` result, chat-only run or differently-signed run could be reused.
+  Capture now copies through a temp file and publishes atomically with a
+  `<ref>.meta.json` sidecar recording `sourcePath`, byte length and sha256;
+  a cache hit is accepted only when the sidecar matches the cache bytes, the
+  file ends with a newline-terminated JSON line, and the parsed run passes the
+  same candidate predicate as the project-dir scan (one shared helper). Any
+  validation failure deletes the cache and sidecar and falls through to the
+  scan; a publish failure leaves no partial cache or temp files behind.
+- **A transient read error no longer deletes a cached reference**
+  (`src/autocapture.ts`). The cache-hit `try/catch` treated every error —
+  including EACCES/EMFILE/EIO from reading a still-valid file — as corruption
+  and unlinked the only persisted reference. Reading is now separate from
+  validating: a read error preserves the cache and returns the unresolved hint
+  naming the error, while content that fails validation is still deleted and
+  re-captured.
+- **Task span fingerprints key on the prompt intent, not the description**
+  (`src/align.ts`). The readable Task head interpolated the presentation-only
+  `description`, so a reworded description with the same prompt and
+  `subagent_type` was reported as a divergence despite matching semantic
+  digests. The head now uses `prompt`; description stays excluded from both
+  the head and the digest, and prompt or `subagent_type` differences still
+  diverge.
+- **Spans are compared in timestamp order** (`src/align.ts`). `align()`
+  compared runs in `flatten()` depth-first order, so interleaved parallel
+  sidechain branches reported a later descendant as the first divergence
+  instead of the chronologically first difference. The deduplicated span
+  sequence is now stably sorted by `ts` (original-index tiebreak) before
+  alignment; `flatten()`'s traversal contract is unchanged.
+- **MultiEdit and fallback fingerprint prefixes use canonical JSON**
+  (`src/align.ts`). Their readable prefixes came from order-preserving
+  `JSON.stringify`, so the same input with a different key order produced
+  different fingerprints even though the semantic digests matched. Both arms
+  now build the prefix from `canonicalJson`, so key order cannot fake a
+  divergence.
+- **A differing signature no longer hides the good-run extra-step reason**
+  (`src/align.ts`). When signatures differed and the good run was a strict
+  extension of the failed run, the signature-only reason override ran with
+  `!firstDivergence` alone and overwrote the extra-step explanation while
+  `goodDivergence` stayed set. The override now requires no divergence on
+  either side.
 
 ### Changed
 
 - **Every version surface moves to 0.12.0** (`VERSION`, `package.json`,
   `package-lock.json`, `src/cli.ts`, `src/server.ts`, `CHANGELOG.md`,
   `docs/demo-results.json`, `web/site.json`, `README.md`, `README.zh-CN.md`).
+- **Release artifacts are configured** (`package.json`,
+  `.github/workflows/release.yml`). `package.json` declares the published
+  `files` list and public `publishConfig`; a `v*.*.*` tag workflow runs
+  typecheck, tests and build, packs the npm tarball plus `dist/checksums.txt`,
+  uploads them as workflow artifacts, and offers an opt-in npm publish job
+  behind `PUBLISH_NPM` / `NPM_TOKEN`.
 
 ## [0.11.0] - 2026-11-24
 

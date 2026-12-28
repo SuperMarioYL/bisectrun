@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import {
+import { createHash } from "node:crypto";
+import { syncBuiltinESMExports } from "node:module";
+import fs, {
   mkdtempSync,
   mkdirSync,
   writeFileSync,
@@ -8,12 +10,14 @@ import {
   chmodSync,
   existsSync,
   readFileSync,
+  readdirSync,
   rmSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseJsonlText, sanitizeCwd } from "../src/parse-jsonl.js";
+import { parseJsonlFile, parseJsonlText, sanitizeCwd } from "../src/parse-jsonl.js";
+import { align } from "../src/align.js";
 import {
   resolveReference,
   isSuccessfulRun,
@@ -38,6 +42,49 @@ function seedProject(home: string, cwd: string, sessions: { uuid: string; text: 
   const dir = join(home, ".claude", "projects", sanitizeCwd(cwd));
   mkdirSync(dir, { recursive: true });
   for (const s of sessions) writeFileSync(join(dir, `${s.uuid}.jsonl`), s.text);
+}
+
+function sha256Hex(text: string | Buffer): string {
+  return createHash("sha256").update(text).digest("hex");
+}
+
+/** Non-empty JSONL lines of a transcript (without trailing newline). */
+function jsonlLines(text: string): string[] {
+  return text.endsWith("\n") ? text.slice(0, -1).split("\n") : text.split("\n");
+}
+
+/**
+ * Seed a reference cache (and by default a matching integrity sidecar) at the
+ * failed run's ref path. Pass `meta: false` for a legacy sidecar-less cache,
+ * or byte/sha256 overrides to simulate a mismatched certificate.
+ */
+function seedCache(
+  home: string,
+  text: string,
+  options: {
+    sig?: typeof failedRun.signature;
+    meta?: boolean;
+    bytes?: number;
+    sha256?: string;
+    sourcePath?: string;
+  } = {},
+): string {
+  const sig = options.sig ?? failedRun.signature;
+  const ref = refPath(sig, home);
+  mkdirSync(refsDir(home), { recursive: true });
+  const bytes = Buffer.from(text, "utf8");
+  writeFileSync(ref, bytes);
+  if (options.meta !== false) {
+    const meta = {
+      sourcePath:
+        options.sourcePath ??
+        join(home, ".claude", "projects", sanitizeCwd(sig.cwd), "sess-good.jsonl"),
+      bytes: options.bytes ?? bytes.length,
+      sha256: options.sha256 ?? sha256Hex(bytes),
+    };
+    writeFileSync(`${ref}.meta.json`, `${JSON.stringify(meta)}\n`);
+  }
+  return ref;
 }
 
 test("isSuccessfulRun: good fixture is a usable reference, failed fixture is not", () => {
@@ -289,4 +336,307 @@ test("resolveReference self-heals a corrupt refs cache (re-scans and returns ok)
   assert.equal(existsSync(ref), true);
   assert.equal(readFileSync(ref, "utf8"), goodText);
   assert.match(result.reason, /captured/);
+});
+
+// fix-cache-hit-reference-integrity — capture persists an integrity sidecar
+// (sourcePath, byte length, sha256) next to the cached reference and publishes
+// through temp files renamed into place, so a partial cache can never be
+// mistaken for a complete capture.
+test("resolveReference publishes an integrity sidecar matching the captured cache bytes", () => {
+  const home = makeHome();
+  seedProject(home, failedRun.signature.cwd, [{ uuid: "sess-good", text: goodText }]);
+
+  const result = resolveReference(failedRun, home);
+  assert.equal(result.ok, true);
+  const ref = refPath(failedRun.signature, home);
+  assert.equal(result.referencePath, ref);
+  assert.equal(readFileSync(ref, "utf8"), goodText);
+
+  const meta = JSON.parse(readFileSync(`${ref}.meta.json`, "utf8"));
+  assert.equal(
+    meta.sourcePath,
+    join(home, ".claude", "projects", sanitizeCwd(failedRun.signature.cwd), "sess-good.jsonl"),
+  );
+  assert.equal(meta.bytes, Buffer.byteLength(goodText));
+  assert.equal(meta.sha256, sha256Hex(goodText));
+  // Only the cache + sidecar were published; no temp files remain in refsDir.
+  const hash = signatureHash(failedRun.signature);
+  assert.deepEqual(readdirSync(refsDir(home)).sort(), [
+    `${hash}.jsonl`,
+    `${hash}.jsonl.meta.json`,
+  ]);
+});
+
+// A failure while publishing (here the sidecar write, after the temp cache was
+// renamed onto refPath) must leave neither a partial cache nor temp files
+// behind, and must still fall back to the uncached source candidate.
+test("resolveReference cleans up refPath and temp files when cache publishing fails", () => {
+  const home = makeHome();
+  seedProject(home, failedRun.signature.cwd, [{ uuid: "sess-good", text: goodText }]);
+
+  const originalWrite = fs.writeFileSync;
+  (fs as unknown as { writeFileSync: unknown }).writeFileSync = () => {
+    const err = new Error("ENOSPC: no space left on device (simulated)") as NodeJS.ErrnoException;
+    err.code = "ENOSPC";
+    throw err;
+  };
+  // tsx compiles this ESM project's named imports as builtin ESM bindings;
+  // syncBuiltinESMExports propagates the patch into them.
+  syncBuiltinESMExports();
+  let result;
+  try {
+    result = resolveReference(failedRun, home);
+  } finally {
+    (fs as unknown as { writeFileSync: unknown }).writeFileSync = originalWrite;
+    syncBuiltinESMExports();
+  }
+
+  assert.equal(result.ok, true);
+  assert.equal(
+    result.referencePath,
+    join(home, ".claude", "projects", sanitizeCwd(failedRun.signature.cwd), "sess-good.jsonl"),
+  );
+  assert.match(result.reason, /could not cache/i);
+  const ref = refPath(failedRun.signature, home);
+  assert.equal(existsSync(ref), false);
+  assert.equal(existsSync(`${ref}.meta.json`), false);
+  assert.deepEqual(readdirSync(refsDir(home)), []);
+});
+
+// fix-cache-hit-reference-integrity — a cache holding only a complete-line
+// prefix of a real transcript (3 of 5 lines: 1 completed Bash span, so it
+// parses cleanly and passes isSuccessfulRun/signaturesMatch) has no sidecar
+// and must be rejected, deleted and re-captured from the source. The resulting
+// full reference yields the real Edit divergence, not the truncated prefix's
+// fabricated extra-step verdict.
+test("resolveReference rejects a 3-line prefix cache without metadata and recaptures the full run", () => {
+  const home = makeHome();
+  seedProject(home, failedRun.signature.cwd, [{ uuid: "sess-good", text: goodText }]);
+  const prefix = `${jsonlLines(goodText).slice(0, 3).join("\n")}\n`;
+  const ref = seedCache(home, prefix, { meta: false });
+
+  const result = resolveReference(failedRun, home);
+  assert.equal(result.ok, true);
+  assert.equal(result.referencePath, ref);
+  assert.equal(readFileSync(ref, "utf8"), goodText);
+  const meta = JSON.parse(readFileSync(`${ref}.meta.json`, "utf8"));
+  assert.equal(meta.bytes, Buffer.byteLength(goodText));
+  assert.equal(meta.sha256, sha256Hex(goodText));
+  assert.match(result.reason, /captured/);
+
+  const aligned = align(failedRun, parseJsonlFile(ref));
+  assert.equal(aligned.matchedDepth, 1);
+  assert.equal(aligned.firstDivergence?.name, "Edit");
+  assert.equal(aligned.goodDivergence?.name, "Edit");
+  assert.ok(
+    aligned.reason.startsWith('First divergence: same tool "Edit" but with different input —'),
+    aligned.reason,
+  );
+});
+
+// fix-cache-hit-reference-integrity — the sidecar's recorded bytes and sha256
+// must equal the cache's actual byte length and digest; a missing or
+// mismatched certificate invalidates the cache and forces a rescan.
+test("resolveReference rejects a cache whose sidecar bytes or sha256 do not match", () => {
+  const prefix = `${jsonlLines(goodText).slice(0, 3).join("\n")}\n`;
+  const cases = [
+    {
+      label: "3-line prefix / sha256 mismatch",
+      text: prefix,
+      overrides: { sha256: "0".repeat(64) },
+    },
+    {
+      label: "3-line prefix / bytes mismatch",
+      text: prefix,
+      overrides: { bytes: Buffer.byteLength(prefix) + 1 },
+    },
+    {
+      label: "full cache / sha256 mismatch",
+      text: goodText,
+      overrides: { sha256: "0".repeat(64) },
+    },
+    {
+      label: "full cache / bytes mismatch",
+      text: goodText,
+      overrides: { bytes: Buffer.byteLength(goodText) + 1 },
+    },
+  ];
+
+  for (const c of cases) {
+    const home = makeHome();
+    seedProject(home, failedRun.signature.cwd, [{ uuid: "sess-good", text: goodText }]);
+    const ref = seedCache(home, c.text, c.overrides);
+
+    const result = resolveReference(failedRun, home);
+    assert.equal(result.ok, true, c.label);
+    assert.equal(result.referencePath, ref, c.label);
+    assert.equal(readFileSync(ref, "utf8"), goodText, c.label);
+    const meta = JSON.parse(readFileSync(`${ref}.meta.json`, "utf8"));
+    assert.equal(meta.bytes, Buffer.byteLength(goodText), c.label);
+    assert.equal(meta.sha256, sha256Hex(goodText), c.label);
+    assert.match(result.reason, /captured/, c.label);
+  }
+});
+
+// fix-cache-hit-reference-integrity — a cache truncated mid-line has a torn
+// final line that parseJsonlText would silently skip, so it must be rejected
+// by the terminated-final-line check even when the sidecar records the torn
+// bytes exactly.
+test("resolveReference rejects a mid-line torn cache even when metadata matches the torn bytes", () => {
+  const home = makeHome();
+  seedProject(home, failedRun.signature.cwd, [{ uuid: "sess-good", text: goodText }]);
+  const ls = jsonlLines(goodText);
+  const torn = `${ls.slice(0, 3).join("\n")}\n${ls[3].slice(0, 40)}`;
+  assert.equal(torn.endsWith("\n"), false);
+  const ref = seedCache(home, torn); // sidecar matches the torn cache bytes
+
+  const result = resolveReference(failedRun, home);
+  assert.equal(result.ok, true);
+  assert.equal(result.referencePath, ref);
+  assert.equal(readFileSync(ref, "utf8"), goodText);
+  const meta = JSON.parse(readFileSync(`${ref}.meta.json`, "utf8"));
+  assert.equal(meta.bytes, Buffer.byteLength(goodText));
+  assert.equal(meta.sha256, sha256Hex(goodText));
+  assert.match(result.reason, /captured/);
+});
+
+// fix-cache-hit-reference-integrity — the cache-hit path must apply the same
+// candidate predicate as the project-dir scan (spans > 0, completed successful
+// run, matching signature, not the failed run). Any parseable-but-invalid
+// cache is rejected, deleted with its sidecar, and the scan runs; with no
+// valid source the result is the existing unresolved hint, not a pointer to
+// the invalid cache.
+test("resolveReference rejects parseable-but-invalid caches and falls back to the scan", () => {
+  const isErrored = goodText.replace('"is_error":false', '"is_error":true');
+  const otherTask = goodText.replace(
+    "Fix the failing test in src/math.ts",
+    "Refactor the auth module completely",
+  );
+  const chatOnly =
+    [
+      '{"parentUuid":null,"uuid":"u1-c","type":"user","message":{"role":"user","content":[{"type":"text","text":"Fix the failing test in src/math.ts"}]},"timestamp":"2026-07-22T08:00:00.000Z","cwd":"/home/alice/myapp","gitBranch":"main"}',
+      '{"parentUuid":"u1-c","uuid":"a1-c","type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Done."}]},"timestamp":"2026-07-22T08:00:05.000Z","cwd":"/home/alice/myapp","gitBranch":"main"}',
+    ].join("\n") + "\n";
+  const cases: { name: string; text: string }[] = [
+    { name: "1-line zero-span prefix", text: `${jsonlLines(goodText)[0]}\n` },
+    { name: "span without tool_result", text: interruptedText },
+    { name: "is_error tool_result", text: isErrored },
+    { name: "chat-only zero spans", text: chatOnly },
+    { name: "different task signature", text: otherTask },
+  ];
+
+  for (const c of cases) {
+    const home = makeHome();
+    // Only the failed transcript exists in the project dir, so once the cache
+    // is rejected the scan cannot resolve a valid reference.
+    seedProject(home, failedRun.signature.cwd, [{ uuid: "sess-failed", text: failedText }]);
+    const ref = seedCache(home, c.text);
+
+    const result = resolveReference(failedRun, home);
+    assert.equal(result.ok, false, `${c.name}: expected unresolved`);
+    assert.equal(result.referencePath, null, `${c.name}: must not point at the cache`);
+    assert.equal(existsSync(ref), false, `${c.name}: cache must be deleted`);
+    assert.equal(existsSync(`${ref}.meta.json`), false, `${c.name}: sidecar must be deleted`);
+    assert.match(result.reason, /could not auto-resolve/i, c.name);
+    assert.match(result.reason, /\.bisect-run/, c.name);
+  }
+});
+
+// fix-cache-hit-reference-integrity — a complete cache with a matching
+// certificate still short-circuits the scan, including after the source
+// project dir is gone, and its bytes/metadata stay untouched.
+test("resolveReference resolves a complete valid cache with matching metadata without scanning", () => {
+  const home = makeHome();
+  seedProject(home, failedRun.signature.cwd, [{ uuid: "sess-good", text: goodText }]);
+  const first = resolveReference(failedRun, home);
+  assert.equal(first.ok, true);
+  const ref = first.referencePath as string;
+  const metaBefore = readFileSync(`${ref}.meta.json`, "utf8");
+
+  rmSync(join(home, ".claude", "projects", sanitizeCwd(failedRun.signature.cwd)), {
+    recursive: true,
+    force: true,
+  });
+
+  const second = resolveReference(failedRun, home);
+  assert.equal(second.ok, true);
+  assert.equal(second.referencePath, ref);
+  assert.match(second.reason, /cache/);
+  assert.equal(readFileSync(ref, "utf8"), goodText);
+  assert.equal(readFileSync(`${ref}.meta.json`, "utf8"), metaBefore);
+});
+
+// fix-cache-preserve-on-read-error — a transient read failure (EACCES from a
+// still-valid cache) must preserve the file and name the error, not delete the
+// only persisted reference as if it were corrupt. Restoring readability makes
+// the same bytes resolve from cache again.
+test("resolveReference preserves a cached reference on a transient read error (EACCES)", () => {
+  const home = makeHome();
+  seedProject(home, failedRun.signature.cwd, [{ uuid: "sess-good", text: goodText }]);
+  const first = resolveReference(failedRun, home);
+  assert.equal(first.ok, true);
+  const ref = first.referencePath as string;
+  rmSync(join(home, ".claude", "projects", sanitizeCwd(failedRun.signature.cwd)), {
+    recursive: true,
+    force: true,
+  });
+
+  chmodSync(ref, 0o000);
+  let blocked;
+  try {
+    blocked = resolveReference(failedRun, home);
+  } finally {
+    chmodSync(ref, 0o644);
+  }
+
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.referencePath, null);
+  assert.equal(existsSync(ref), true);
+  assert.match(blocked.reason, /could not read cached reference/i);
+  assert.match(blocked.reason, /EACCES|permission denied/i);
+
+  const restored = resolveReference(failedRun, home);
+  assert.equal(restored.ok, true);
+  assert.equal(restored.referencePath, ref);
+  assert.match(restored.reason, /cache/);
+});
+
+// fix-cache-preserve-on-read-error — the same preserve path covers transient
+// resource/IO errors (EMFILE, EIO) that are not content corruption.
+test("resolveReference preserves a cached reference on simulated EMFILE and EIO read errors", () => {
+  const home = makeHome();
+  seedProject(home, failedRun.signature.cwd, [{ uuid: "sess-good", text: goodText }]);
+  const first = resolveReference(failedRun, home);
+  assert.equal(first.ok, true);
+  const ref = first.referencePath as string;
+  rmSync(join(home, ".claude", "projects", sanitizeCwd(failedRun.signature.cwd)), {
+    recursive: true,
+    force: true,
+  });
+
+  for (const code of ["EMFILE", "EIO"] as const) {
+    const originalRead = fs.readFileSync;
+    (fs as unknown as { readFileSync: unknown }).readFileSync = () => {
+      const err = new Error(`${code}: simulated read error`) as NodeJS.ErrnoException;
+      err.code = code;
+      throw err;
+    };
+    syncBuiltinESMExports();
+    let result;
+    try {
+      result = resolveReference(failedRun, home);
+    } finally {
+      (fs as unknown as { readFileSync: unknown }).readFileSync = originalRead;
+      syncBuiltinESMExports();
+    }
+    assert.equal(result.ok, false, code);
+    assert.equal(result.referencePath, null, code);
+    assert.equal(existsSync(ref), true, `${code}: cache must be preserved`);
+    assert.equal(existsSync(`${ref}.meta.json`), true, `${code}: sidecar must be preserved`);
+    assert.match(result.reason, new RegExp(code), code);
+  }
+
+  const restored = resolveReference(failedRun, home);
+  assert.equal(restored.ok, true);
+  assert.equal(restored.referencePath, ref);
 });

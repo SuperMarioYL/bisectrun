@@ -117,15 +117,15 @@
           "en": "How it works"
         },
         "body": {
-          "zh": "parse-jsonl.ts 将 tool_use 与 tool_result 关联并建立 Span 树；align.ts 将其展平后逐项比较按工具定义的指纹。cli.ts 输出文字或 JSON，server.ts 提供本地并排视图。这个过程读取历史记录，不重新执行工具调用。",
-          "en": "parse-jsonl.ts pairs tool_use and tool_result records into Span trees. align.ts flattens the trees and compares tool-specific fingerprints in order. cli.ts emits text or JSON; server.ts supplies the local side-by-side view. The process reads history without executing the recorded calls."
+          "zh": "parse-jsonl.ts 将 tool_use 与 tool_result 关联并建立 Span 树；align.ts 将其展平后按时间顺序逐项比较按工具定义的指纹。cli.ts 输出文字或 JSON，server.ts 提供本地并排视图。这个过程读取历史记录，不重新执行工具调用。",
+          "en": "parse-jsonl.ts pairs tool_use and tool_result records into Span trees. align.ts flattens the trees and compares tool-specific fingerprints in chronological order. cli.ts emits text or JSON; server.ts supplies the local side-by-side view. The process reads history without executing the recorded calls."
         },
         "image": {
           "light": "/assets/presentation/architecture-light.svg",
           "dark": "/assets/presentation/architecture-dark.svg",
           "alt": {
-            "zh": "parse-jsonl.ts 将 tool_use 与 tool_result 关联并建立 Span 树；align.ts 将其展平后逐项比较按工具定义的指纹。cli.ts 输出文字或 JSON，server.ts 提供本地并排视图。这个过程读取历史记录，不重新执行工具调用。",
-            "en": "parse-jsonl.ts pairs tool_use and tool_result records into Span trees. align.ts flattens the trees and compares tool-specific fingerprints in order. cli.ts emits text or JSON; server.ts supplies the local side-by-side view. The process reads history without executing the recorded calls."
+            "zh": "parse-jsonl.ts 将 tool_use 与 tool_result 关联并建立 Span 树；align.ts 将其展平后按时间顺序逐项比较按工具定义的指纹。cli.ts 输出文字或 JSON，server.ts 提供本地并排视图。这个过程读取历史记录，不重新执行工具调用。",
+            "en": "parse-jsonl.ts pairs tool_use and tool_result records into Span trees. align.ts flattens the trees and compares tool-specific fingerprints in chronological order. cli.ts emits text or JSON; server.ts supplies the local side-by-side view. The process reads history without executing the recorded calls."
           },
           "mobile": {
             "light": "/assets/presentation/architecture-mobile-light.svg",
@@ -268,7 +268,7 @@
     {
       "version": "v0.12.0",
       "date": "2026-12-29",
-      "note": "Version surfaces move to 0.12.0 in lockstep with the release tag; the CLI, package manifest, --ui footer, site content and changelog all report 0.12.0."
+      "note": "fix: JSONL null lines are skipped; task signatures keep the raw full first prompt and normalize at compare time; cached references are verified against a sha256 sidecar and the same candidate rules as a scan, with read errors preserving the cache; Task fingerprints key on the prompt intent; alignment compares spans in timestamp order; MultiEdit and fallback prefixes use canonical JSON; a differing signature no longer hides the good-run extra-step reason. Release artifacts are configured and version surfaces move to 0.12.0."
     },
     {
       "version": "v0.11.0",

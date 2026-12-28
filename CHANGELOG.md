@@ -85,6 +85,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   typecheck, tests and build, packs the npm tarball plus `dist/checksums.txt`,
   uploads them as workflow artifacts, and offers an opt-in npm publish job
   behind `PUBLISH_NPM` / `NPM_TOKEN`.
+- **Published docs and demo captures match the 0.12.0 behavior** (`README.md`,
+  `README.zh-CN.md`, `docs/demo-results.json`, `web/site.json`). Both READMEs
+  now describe the full-input fingerprint, cache-integrity and release-workflow
+  behavior; the demo record and site demo outputs were re-captured from the
+  shipped binary.
 
 ## [0.11.0] - 2026-11-24
 
@@ -302,6 +307,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Fixes-only iteration, no new features and no stack/runtime change.
 
+## [0.5.0] - 2026-08-17
+
+### Added
+
+- **Machine-readable `--json` CI output** (`src/cli.ts`). Emits the result
+  payload as JSON to stdout, marks `--json` and `--ui` as mutually exclusive,
+  and adds opt-in exit codes (0 when a divergence is found, 2 when the runs
+  align completely, 1 on errors) that apply only in `--json` mode.
+
+### Fixed
+
+- **Bind the `--ui` server to localhost** (`src/server.ts`). The local diff
+  page is reachable from the machine only, not from other interfaces.
+- **Gate the transcript parse guard on parsed records instead of spans**
+  (`src/parse-jsonl.ts`). A valid chat-only transcript (records present, no
+  `tool_use`) now parses cleanly instead of being reported as "not a Claude
+  Code session JSONL?", while garbage input still throws.
+- **Wrap `readdirSync` in the autocapture scan** (`src/autocapture.ts`). An
+  unreadable project directory now returns the unresolved hint instead of
+  throwing an uncaught error.
+- **Self-heal a corrupt cached reference** (`src/autocapture.ts`). A cached
+  transcript that fails to parse is deleted and the project-dir scan runs
+  again, instead of failing every later auto-resolve on the same bad cache;
+  a failed cache write also removes any partial file.
+
 ## [0.4.0] - 2026-08-14
 
 ### Fixed
@@ -388,6 +418,7 @@ No new features and no stack/runtime change in this release.
 [0.8.0]: https://github.com/SuperMarioYL/bisectrun/releases/tag/v0.8.0
 [0.7.0]: https://github.com/SuperMarioYL/bisectrun/releases/tag/v0.7.0
 [0.6.0]: https://github.com/SuperMarioYL/bisectrun/releases/tag/v0.6.0
+[0.5.0]: https://github.com/SuperMarioYL/bisectrun/releases/tag/v0.5.0
 [0.4.0]: https://github.com/SuperMarioYL/bisectrun/releases/tag/v0.4.0
 [0.3.0]: https://github.com/SuperMarioYL/bisectrun/releases/tag/v0.3.0
 [0.2.0]: https://github.com/SuperMarioYL/bisectrun/releases/tag/v0.2.0

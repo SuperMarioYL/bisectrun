@@ -23,12 +23,12 @@ Two runs of a repair task may choose the same tools but write different content.
   <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="assets/presentation/architecture-mobile-dark.svg">
   <source media="(max-width: 640px)" srcset="assets/presentation/architecture-mobile-light.svg">
   <source media="(prefers-color-scheme: dark)" srcset="assets/presentation/architecture-dark.svg">
-  <img src="assets/presentation/architecture-light.svg" width="1000" alt="parse-jsonl.ts pairs tool_use and tool_result records into Span trees. align.ts flattens the trees and compares tool-specific fingerprints in order. cli.ts emits text or JSON; server.ts supplies the local side-by-side view. The process reads history without executing the recorded calls.">
+  <img src="assets/presentation/architecture-light.svg" width="1000" alt="parse-jsonl.ts pairs tool_use and tool_result records into Span trees. align.ts flattens the trees and compares tool-specific fingerprints in chronological order. cli.ts emits text or JSON; server.ts supplies the local side-by-side view. The process reads history without executing the recorded calls.">
 </picture>
 
-parse-jsonl.ts pairs tool_use and tool_result records into Span trees. align.ts flattens the trees and compares tool-specific fingerprints in order. cli.ts emits text or JSON; server.ts supplies the local side-by-side view. The process reads history without executing the recorded calls.
+parse-jsonl.ts pairs tool_use and tool_result records into Span trees. align.ts flattens the trees and compares tool-specific fingerprints in chronological order. cli.ts emits text or JSON; server.ts supplies the local side-by-side view. The process reads history without executing the recorded calls.
 
-Fingerprint rules live in [align.ts](src/align.ts), and reference discovery in [autocapture.ts](src/autocapture.ts). Edit fingerprints include old_string and new_string; Write and MultiEdit include content summaries.
+Fingerprint rules live in [align.ts](src/align.ts), and reference discovery in [autocapture.ts](src/autocapture.ts). Each tool-specific fingerprint pairs a readable head (Edit includes old_string and new_string; Write and MultiEdit include the file path and a content preview) with a sha256 digest of the full canonical tool input, excluding presentation-only labels such as Bash and Task `description`.
 
 ## Install
 
@@ -40,6 +40,8 @@ cd bisectrun
 npm ci
 npm run build
 ```
+
+Run `npm test` to execute the suite. Pushing a `v*.*.*` tag runs `.github/workflows/release.yml`, which typechecks, tests, builds, packs the npm tarball and `dist/checksums.txt`, and uploads both as workflow artifacts; the optional npm publish job stays off unless the `PUBLISH_NPM` repository variable and `NPM_TOKEN` secret are configured.
 
 ## Quickstart
 
@@ -172,7 +174,7 @@ Inputs are transcript JSONL files; outputs support human review or scripts. JSON
 
 ## Configuration
 
-Task signatures combine cwd, git branch and normalized prompt. Auto references live under `~/.bisect-run/refs`; candidates need at least one span, a result for every span, and no is_error result. JSON mode exits 0 when a divergence is found, 2 when fully aligned, and 1 on errors. Text mode retains its original exit behavior. An input that yields no transcript records, or a transcript with no tool calls, is reported as an error (exit 1) instead of a verdict — there is nothing to compare.
+Task signatures combine cwd, git branch and normalized prompt. Auto references live under `~/.bisect-run/refs`; candidates need at least one span, a result for every span, no is_error result, and a matching task signature. A cached reference is reused only when its `.meta.json` sidecar matches the cache bytes (source path, byte length, sha256), the file ends on a complete JSON line, and the cached run passes the same candidate checks; capture publishes through a temporary file and rename, invalid content is deleted and re-captured, and a read error preserves the cache. JSON mode exits 0 when a divergence is found, 2 when fully aligned, and 1 on errors. Text mode retains its original exit behavior. An input that yields no transcript records, or a transcript with no tool calls, is reported as an error (exit 1) instead of a verdict — there is nothing to compare.
 
 ## Roadmap and scope
 

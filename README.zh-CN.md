@@ -23,12 +23,12 @@
   <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="assets/presentation/architecture-mobile-dark.svg">
   <source media="(max-width: 640px)" srcset="assets/presentation/architecture-mobile-light.svg">
   <source media="(prefers-color-scheme: dark)" srcset="assets/presentation/architecture-dark.svg">
-  <img src="assets/presentation/architecture-light.svg" width="1000" alt="parse-jsonl.ts 将 tool_use 与 tool_result 关联并建立 Span 树；align.ts 将其展平后逐项比较按工具定义的指纹。cli.ts 输出文字或 JSON，server.ts 提供本地并排视图。这个过程读取历史记录，不重新执行工具调用。">
+  <img src="assets/presentation/architecture-light.svg" width="1000" alt="parse-jsonl.ts 将 tool_use 与 tool_result 关联并建立 Span 树；align.ts 将其展平后按时间顺序逐项比较按工具定义的指纹。cli.ts 输出文字或 JSON，server.ts 提供本地并排视图。这个过程读取历史记录，不重新执行工具调用。">
 </picture>
 
-parse-jsonl.ts 将 tool_use 与 tool_result 关联并建立 Span 树；align.ts 将其展平后逐项比较按工具定义的指纹。cli.ts 输出文字或 JSON，server.ts 提供本地并排视图。这个过程读取历史记录，不重新执行工具调用。
+parse-jsonl.ts 将 tool_use 与 tool_result 关联并建立 Span 树；align.ts 将其展平后按时间顺序逐项比较按工具定义的指纹。cli.ts 输出文字或 JSON，server.ts 提供本地并排视图。这个过程读取历史记录，不重新执行工具调用。
 
-指纹规则在 [align.ts](src/align.ts)，参考会话定位在 [autocapture.ts](src/autocapture.ts)。Edit 指纹包含 old_string 和 new_string；Write、MultiEdit 也包含内容摘要。
+指纹规则在 [align.ts](src/align.ts)，参考会话定位在 [autocapture.ts](src/autocapture.ts)。每个工具指纹由可读头部（Edit 包含 old_string 与 new_string；Write、MultiEdit 包含文件路径和内容预览）和完整规范化工具输入的 sha256 摘要组成，Bash 与 Task 的 `description` 这类纯展示字段不参与摘要。
 
 ## 安装
 
@@ -40,6 +40,8 @@ cd bisectrun
 npm ci
 npm run build
 ```
+
+运行 `npm test` 可执行测试套件。推送 `v*.*.*` 标签会触发 `.github/workflows/release.yml`，依次执行类型检查、测试和构建，打包 npm tarball 并生成 `dist/checksums.txt`，作为工作流产物上传；npm 发布任务默认关闭，需要配置 `PUBLISH_NPM` 仓库变量和 `NPM_TOKEN` 密钥。
 
 ## 快速开始
 
@@ -172,7 +174,7 @@ $ node dist/cli.js test/fixtures/failed-session.jsonl test/fixtures/good-session
 
 ## 配置
 
-任务签名是 cwd、git branch 和规范化 prompt。自动参考目录为 `~/.bisect-run/refs`；候选会话需至少一个 Span、每个 Span 都有结果且没有 is_error。JSON 模式退出码：找到差异为 0，完全对齐为 2，错误为 1。文本模式保留原有退出行为。解析不到任何会话记录，或会话中没有任何工具调用时，会按错误处理（退出码 1），而不是给出结论——因为没有任何步骤可以比较。
+任务签名由 cwd、git branch 和规范化 prompt 组成。自动参考目录为 `~/.bisect-run/refs`；候选会话需至少一个 Span、每个 Span 都有结果、没有 is_error 结果，且任务签名匹配。缓存参考只有在同目录的 `.meta.json` 校验文件与缓存字节一致（源路径、字节长度、sha256）、文件以完整 JSON 行结束，并且缓存的会话通过同一套候选检查时才会复用；捕获通过临时文件加 rename 原子发布，无效内容会删除并重新捕获，读取错误则保留缓存。JSON 模式退出码：找到差异为 0，完全对齐为 2，错误为 1。文本模式保留原有退出行为。解析不到任何会话记录，或会话中没有任何工具调用时，会按错误处理（退出码 1），而不是给出结论——因为没有任何步骤可以比较。
 
 ## 路线图与范围
 

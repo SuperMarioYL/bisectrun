@@ -5,6 +5,36 @@ All notable changes to **BisectRun** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.0] - 2026-12-29
+
+### Fixed
+
+- **A JSONL `null` line is skipped like any other malformed line**
+  (`src/parse-jsonl.ts`). `parseJsonlText` pushed the result of `JSON.parse`
+  unchecked, so a line containing the JSON literal `null` made `buildRun` throw
+  `TypeError: Cannot read properties of null (reading 'uuid')` instead of
+  tolerating the malformed line, and a valid transcript with one stray `null`
+  line could not be bisected. Non-object JSON lines are now skipped; a file
+  with no remaining transcript records still reaches the documented "no
+  parseable transcript records" diagnostic.
+- **The task signature keeps the raw full first user prompt and normalizes it
+  at compare and hash time** (`src/parse-jsonl.ts`, `src/cli.ts`,
+  `src/types.ts`). `buildRun` used to store only the first line sliced to 200
+  characters before `normalizePrompt` ever saw it, so whitespace-equivalent
+  prompts that differed in line breaks or around the cutoff compared as
+  different tasks (different signature hash, skipped reference), while
+  distinct prompts sharing a first line collided. The stored
+  `signature.prompt` is now the full raw first user text; `signaturesMatch` and
+  `signatureHash` normalize it when comparing or hashing, `--json` and
+  `/result.json` carry the full prompt, and the headless signature-mismatch
+  warning still prints one first line truncated to 200 characters.
+
+### Changed
+
+- **Every version surface moves to 0.12.0** (`VERSION`, `package.json`,
+  `package-lock.json`, `src/cli.ts`, `src/server.ts`, `CHANGELOG.md`,
+  `docs/demo-results.json`, `web/site.json`, `README.md`, `README.zh-CN.md`).
+
 ## [0.11.0] - 2026-11-24
 
 ### Fixed
@@ -300,6 +330,7 @@ No new features and no stack/runtime change in this release.
   local hono server and opens a browser rendering the two derived span trees
   side-by-side with the first divergence span highlighted.
 
+[0.12.0]: https://github.com/SuperMarioYL/bisectrun/releases/tag/v0.12.0
 [0.11.0]: https://github.com/SuperMarioYL/bisectrun/releases/tag/v0.11.0
 [0.10.0]: https://github.com/SuperMarioYL/bisectrun/releases/tag/v0.10.0
 [0.9.0]: https://github.com/SuperMarioYL/bisectrun/releases/tag/v0.9.0

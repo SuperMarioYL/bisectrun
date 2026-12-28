@@ -9,7 +9,7 @@
 
 **Compare two Claude Code transcripts and locate the first difference in their tool inputs.**
 
-`v0.11.0` · `Node.js 20+` · [MIT](LICENSE)
+`v0.12.0` · `Node.js 20+` · [MIT](LICENSE)
 
 [Website](https://bisectrun.lei6393.com) · [Demo record](docs/demo-results.json)
 

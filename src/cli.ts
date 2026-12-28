@@ -34,7 +34,7 @@ program
     "--json",
     "emit machine-readable AlignmentResult JSON to stdout (CI mode; opt-in exit codes; mutually exclusive with --ui)",
   )
-  .version("0.11.0")
+  .version("0.12.0")
   .action(
     (failed: string, good: string | undefined, opts: { ui: boolean; port: string; color: boolean; json: boolean }) => {
       // --json and --ui are two different output modes and cannot both hold.
@@ -139,6 +139,11 @@ function assertComparable(run: ParsedRun, source: string): void {
   }
 }
 
+/** Render a stored full prompt as one short line for headless output. */
+function displayPrompt(prompt: string): string {
+  return prompt.split("\n")[0].slice(0, 200);
+}
+
 function paint(color: boolean, code: string, text: string): string {
   if (!color) return text;
   return `\x1b[${code}m${text}\x1b[0m`;
@@ -165,8 +170,8 @@ function printHeadless(result: AlignmentResult, color: boolean): void {
 
   if (!result.signaturesMatch) {
     console.log(paint(color, "1;33", "⚠  signatures differ — possibly different tasks"));
-    console.log(`  failed: cwd=${result.failed.cwd} branch=${result.failed.gitBranch ?? "-"} prompt="${result.failed.prompt}"`);
-    console.log(`  good:   cwd=${result.good.cwd} branch=${result.good.gitBranch ?? "-"} prompt="${result.good.prompt}"`);
+    console.log(`  failed: cwd=${result.failed.cwd} branch=${result.failed.gitBranch ?? "-"} prompt="${displayPrompt(result.failed.prompt)}"`);
+    console.log(`  good:   cwd=${result.good.cwd} branch=${result.good.gitBranch ?? "-"} prompt="${displayPrompt(result.good.prompt)}"`);
     console.log();
   }
 

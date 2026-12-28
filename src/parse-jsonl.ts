@@ -195,7 +195,16 @@ export function parseJsonlText(text: string): ParsedRun {
     const trimmed = line.trim();
     if (!trimmed) continue;
     try {
-      records.push(JSON.parse(trimmed) as RawRecord);
+      // A JSON line can parse to a non-object (`null`, a number, a string, an
+      // array). Pushing it would crash buildRun when it reads `r.uuid`, before
+      // the whole-file guard can report the documented "not a Claude Code
+      // session JSONL?" diagnostic, and would break a valid transcript that
+      // carries one stray malformed line. Treat non-object lines like any
+      // other malformed line: skip them. (fix-jsonl-null-line-tolerant)
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        records.push(parsed as RawRecord);
+      }
     } catch {
       // Skip malformed lines silently — transcripts occasionally have partial tails.
     }
@@ -239,7 +248,13 @@ export function buildRun(records: RawRecord[]): ParsedRun {
       const blocks = asBlocks(r.message.content);
       const textBlock = blocks.find((b) => b.type === "text" && typeof b.text === "string" && b.text.trim());
       if (textBlock?.text) {
-        prompt = textBlock.text.split("\n")[0].slice(0, 200);
+        // Store the raw full first user text. Comparison and hashing normalize
+        // whitespace at compare time (signaturesMatch / signatureHash), so
+        // prompts that normalize equal match even when they differ across line
+        // breaks or the old 200-char cutoff, and distinct prompts sharing a
+        // first line no longer collide. The 200-char single-line form is only
+        // for the headless mismatch display. (fix-signature-prompt-normalization)
+        prompt = textBlock.text;
         promptFound = true;
       }
     }

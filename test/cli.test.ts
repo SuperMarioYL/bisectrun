@@ -286,3 +286,128 @@ test("two empty transcripts fail loudly instead of reporting no divergence", () 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// fix-signature-prompt-normalization — buildRun used to store only the first
+// line of the first user prompt sliced to 200 chars before normalizePrompt
+// ever saw it, so whitespace-equivalent multi-line prompts compared as
+// different tasks while distinct prompts sharing a first line collided. The
+// stored prompt is now the full raw first user text; the headless
+// signature-mismatch warning still renders one first line truncated to 200
+// chars, while --json carries the full prompt values.
+function transcriptWithPrompt(prompt: string): string {
+  const base = { cwd: "/home/alice/myapp", gitBranch: "main" };
+  return [
+    JSON.stringify({
+      parentUuid: null,
+      uuid: "u-prompt",
+      type: "user",
+      message: { role: "user", content: [{ type: "text", text: prompt }] },
+      timestamp: "2026-07-22T09:00:00.000Z",
+      ...base,
+    }),
+    JSON.stringify({
+      parentUuid: "u-prompt",
+      uuid: "a-prompt",
+      type: "assistant",
+      message: {
+        role: "assistant",
+        content: [{ type: "tool_use", id: "toolu_t1", name: "Bash", input: { command: "echo hi" } }],
+      },
+      timestamp: "2026-07-22T09:00:05.000Z",
+      ...base,
+    }),
+    JSON.stringify({
+      parentUuid: "a-prompt",
+      uuid: "u-result",
+      type: "user",
+      message: {
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: "toolu_t1", content: "hi", is_error: false }],
+      },
+      timestamp: "2026-07-22T09:00:06.000Z",
+      ...base,
+    }),
+  ].join("\n");
+}
+
+test("signature-mismatch display truncates prompts to one 200-char line, --json keeps the full raw prompt", () => {
+  const dir = mkdtempSync(join(tmpdir(), "bisectrun-prompt-"));
+  const failedPath = join(dir, "failed-prompt.jsonl");
+  const goodPath = join(dir, "good-prompt.jsonl");
+  const failedPrompt = `${"F".repeat(230)}\nfailed second line`;
+  const goodPrompt = `${"G".repeat(230)}\ngood second line`;
+  try {
+    writeFileSync(failedPath, transcriptWithPrompt(failedPrompt));
+    writeFileSync(goodPath, transcriptWithPrompt(goodPrompt));
+
+    const text = runCli([failedPath, goodPath]);
+    assert.equal(text.status, 0, `expected exit 0, got ${text.status}; stderr=${text.stderr}`);
+    assert.match(text.stdout, new RegExp(`failed: cwd=/home/alice/myapp branch=main prompt="${"F".repeat(200)}"\\n`));
+    assert.match(text.stdout, new RegExp(`good:   cwd=/home/alice/myapp branch=main prompt="${"G".repeat(200)}"\\n`));
+    assert.ok(!text.stdout.includes("failed second line"), "headless display must not print the second prompt line");
+    assert.ok(!text.stdout.includes("good second line"), "headless display must not print the second prompt line");
+
+    const json = runCli([failedPath, goodPath, "--json"]);
+    assert.equal(json.status, 2, `expected exit 2, got ${json.status}; stderr=${json.stderr}`);
+    const parsed = JSON.parse(json.stdout);
+    assert.equal(parsed.signaturesMatch, false);
+    assert.equal(parsed.failed.prompt, failedPrompt);
+    assert.equal(parsed.good.prompt, goodPrompt);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("whitespace-equivalent multi-line prompts match while the stored prompts stay raw and full", () => {
+  const dir = mkdtempSync(join(tmpdir(), "bisectrun-prompt-"));
+  const failedPath = join(dir, "failed-prompt.jsonl");
+  const goodPath = join(dir, "good-prompt.jsonl");
+  const failedPrompt = "Fix the failing test\nin src/math.ts";
+  const goodPrompt = "Fix the failing test in src/math.ts";
+  try {
+    writeFileSync(failedPath, transcriptWithPrompt(failedPrompt));
+    writeFileSync(goodPath, transcriptWithPrompt(goodPrompt));
+
+    const json = runCli([failedPath, goodPath, "--json"]);
+    assert.equal(json.status, 2, `expected exit 2, got ${json.status}; stderr=${json.stderr}`);
+    const parsed = JSON.parse(json.stdout);
+    assert.equal(parsed.signaturesMatch, true);
+    assert.equal(parsed.failed.prompt, failedPrompt);
+    assert.equal(parsed.good.prompt, goodPrompt);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// fix-jsonl-null-line-tolerant — a line that parses to JSON null used to be
+// pushed into the record list unchecked, so buildRun threw a raw TypeError
+// before the whole-file guard could emit its diagnostic. Non-object JSON lines
+// are now skipped like any other malformed line.
+test("a stray JSON null line is skipped while a valid transcript still bisects", () => {
+  const dir = mkdtempSync(join(tmpdir(), "bisectrun-null-"));
+  const failedPath = join(dir, "failed-with-null.jsonl");
+  try {
+    writeFileSync(failedPath, `${readFileSync(failedFixture, "utf8").trimEnd()}\nnull\n`);
+    const res = runCli([failedPath, goodFixture]);
+    assert.equal(res.status, 0, `expected exit 0, got ${res.status}; stderr=${res.stderr}`);
+    assert.match(res.stdout, /BisectRun — first divergence/);
+    assert.match(res.stdout, /matched depth: 1/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a transcript containing only a JSON null line exits 1 with the clean diagnostic", () => {
+  const dir = mkdtempSync(join(tmpdir(), "bisectrun-null-"));
+  const onlyNull = join(dir, "only-null.jsonl");
+  try {
+    writeFileSync(onlyNull, "\nnull\n");
+    const res = runCli([onlyNull, goodFixture]);
+    assert.equal(res.status, 1, `expected exit 1, got ${res.status}; stdout=${res.stdout}`);
+    assert.match(res.stderr, /no parseable transcript records/);
+    assert.doesNotMatch(res.stderr, /Cannot read properties of null|TypeError/);
+    assert.equal(res.stdout.trim(), "");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

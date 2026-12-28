@@ -9,7 +9,7 @@
 
 **对照两次 Claude Code 会话，定位工具输入首次出现差异的位置。**
 
-`v0.11.0` · `Node.js 20+` · [MIT](LICENSE)
+`v0.12.0` · `Node.js 20+` · [MIT](LICENSE)
 
 [Website](https://bisectrun.lei6393.com) · [Demo record](docs/demo-results.json)
 

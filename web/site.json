@@ -10,7 +10,7 @@
   },
   "meta": {
     "visual_profile": "neon-particle",
-    "content_version": "0.11.0",
+    "content_version": "0.12.0",
     "demo_source": "docs/demo-results.json"
   },
   "hero": {
@@ -261,10 +261,15 @@
     }
   ],
   "footer": {
-    "tag": "0.11.0 · Node.js 20+ · MIT"
+    "tag": "0.12.0 · Node.js 20+ · MIT"
   },
-  "content_version": "v0.11.0",
+  "content_version": "v0.12.0",
   "changelog": [
+    {
+      "version": "v0.12.0",
+      "date": "2026-12-29",
+      "note": "Version surfaces move to 0.12.0 in lockstep with the release tag; the CLI, package manifest, --ui footer, site content and changelog all report 0.12.0."
+    },
     {
       "version": "v0.11.0",
       "date": "2026-11-24",

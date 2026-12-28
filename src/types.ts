@@ -40,7 +40,7 @@ export interface RunSignature {
   cwd: string;
   /** The git branch the run was performed against, if any. */
   gitBranch?: string;
-  /** The first-line task / prompt that kicked off the run. */
+  /** The raw full first textual user prompt that kicked off the run (normalized only when compared or hashed). */
   prompt: string;
   /** Total number of spans derived from the transcript. */
   spanCount: number;
